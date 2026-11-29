@@ -9,8 +9,6 @@ system.
 
 from __future__ import annotations
 
-import json
-
 ERR_INVALID = "invalid-record"
 ERR_SCOPE = "invalid-scope"
 ERR_EMPTY = "empty-result"
@@ -27,8 +25,17 @@ def _is_internal(key):
     )
 
 
-def _clean(record):
-    return {key: value for key, value in record.items() if not _is_internal(key)}
+def _deep_clean(node):
+    """Copy ``node`` recursively, dropping internal keys at every level."""
+    if isinstance(node, dict):
+        return {
+            key: _deep_clean(value)
+            for key, value in node.items()
+            if not _is_internal(key)
+        }
+    if isinstance(node, (list, tuple)):
+        return [_deep_clean(item) for item in node]
+    return node
 
 
 def _extend(target, value):
@@ -39,13 +46,18 @@ def _extend(target, value):
 
 
 def _values_at(record, path):
-    """Return every value reachable through a dotted path, lists flattened."""
+    """Return every value reachable through a dotted path.
+
+    Lists and tuples are flattened element by element, including when the
+    final segment of the path points at an array.
+    """
     current = [record]
     for part in path.split("."):
         found = []
         for node in current:
-            if isinstance(node, dict) and part in node:
-                _extend(found, node[part])
+            if isinstance(node, dict):
+                if part in node:
+                    _extend(found, node[part])
             elif isinstance(node, (list, tuple)):
                 for item in node:
                     if isinstance(item, dict) and part in item:
@@ -54,15 +66,27 @@ def _values_at(record, path):
     return current
 
 
-def collect(subject, stores, _seen=None):
-    """Return the exported records that reference ``subject``."""
+def _matches(record, fields, target):
+    """True if any declared match field holds ``target`` exactly."""
+    for path in fields:
+        for value in _values_at(record, path):
+            if isinstance(value, str) and value.strip() == target:
+                return True
+    return False
+
+
+def collect(subject, stores):
+    """Return the exported records that reference ``subject``.
+
+    Raises ``ValueError("empty-result")`` when no record matches.
+    """
     if not isinstance(subject, str) or not subject.strip():
         raise ValueError(ERR_INVALID)
     target = subject.strip()
     if not isinstance(stores, (list, tuple)):
         raise ValueError(ERR_INVALID)
     exported = []
-    seen = set() if _seen is None else _seen
+    seen_by_store = {}
     for store in stores:
         if not isinstance(store, dict):
             raise ValueError(ERR_INVALID)
@@ -73,24 +97,32 @@ def collect(subject, stores, _seen=None):
         pages = store.get("pages")
         if not isinstance(pages, (list, tuple)):
             raise ValueError(ERR_INVALID)
-        fields = store.get("subject_fields") or ["subject_id"]
+        fields = store.get("subject_fields")
+        if fields is None:
+            fields = ["subject_id"]
         if not isinstance(fields, (list, tuple)) or not fields:
             raise ValueError(ERR_INVALID)
+        for path in fields:
+            if not isinstance(path, str) or not path:
+                raise ValueError(ERR_INVALID)
+        seen = seen_by_store.setdefault(store_name, set())
         for page in pages:
             if not isinstance(page, (list, tuple)):
                 raise ValueError(ERR_INVALID)
             for record in page:
                 if not isinstance(record, dict) or "id" not in record:
                     raise ValueError(ERR_INVALID)
-                if record.get("subject_id") != target:
+                if not _matches(record, fields, target):
                     continue
                 reference = str(record["id"])
                 if reference in seen:
                     continue
                 seen.add(reference)
-                item = _clean(dict(record))
+                item = _deep_clean(record)
                 item["store"] = store_name
                 exported.append(item)
+    if not exported:
+        raise ValueError(ERR_EMPTY)
     return exported
 
 
@@ -121,9 +153,9 @@ def filter_scope(records, scope):
         if text == "all":
             include_all = True
         elif text.startswith("!"):
-            included.add(text[1:].strip())
+            excluded.add(text[1:].strip())
         else:
-            excluded.add(text)
+            included.add(text)
     since = _bound(scope.get("since"))
     until = _bound(scope.get("until"))
     out = []
@@ -141,12 +173,21 @@ def filter_scope(records, scope):
             continue
         if not include_all and name not in included:
             continue
-        if since is not None and stamp <= since:
+        if since is not None and stamp < since:
             continue
         if until is not None and stamp > until:
             continue
         out.append(record)
     return out
+
+
+def _redact(node):
+    """Rebuild ``node`` with every scalar leaf replaced by the marker."""
+    if isinstance(node, dict):
+        return {key: _redact(value) for key, value in node.items()}
+    if isinstance(node, (list, tuple)):
+        return [_redact(item) for item in node]
+    return _MARKER
 
 
 def redact_third_party(records):
@@ -159,29 +200,25 @@ def redact_third_party(records):
             raise ValueError(ERR_INVALID)
         item = dict(record)
         third = record.get("third_party")
-        if third is None:
-            out.append(item)
-            continue
-        if not isinstance(third, (dict, list, tuple)):
-            raise ValueError(
-                "invalid third party %r in record %s" % (third, record.get("id"))
-            )
-        if isinstance(third, (list, tuple)):
-            item["third_party"] = third
-        else:
-            item["third_party"] = {
-                key: (value if isinstance(value, (dict, list, tuple)) else _MARKER)
-                for key, value in third.items()
-            }
+        if third is not None:
+            if not isinstance(third, (dict, list, tuple)):
+                raise ValueError(ERR_THIRD)
+            item["third_party"] = _redact(third)
         out.append(item)
     return out
 
 
 def _contains(node, target):
+    """Recursive exact-match search over map keys/values and array elements."""
     if isinstance(node, dict):
-        return any(_contains(value, target) for value in node.values())
+        for key, value in node.items():
+            if isinstance(key, str) and key.strip() == target:
+                return True
+            if _contains(value, target):
+                return True
+        return False
     if isinstance(node, (list, tuple)):
-        return any(_contains(value, target) for value in node)
+        return any(_contains(item, target) for item in node)
     if isinstance(node, str):
         return node.strip() == target
     return False
@@ -198,8 +235,7 @@ def check_residual(records, subject):
     for record in records:
         if not isinstance(record, dict):
             raise ValueError(ERR_INVALID)
-        text = json.dumps(record, sort_keys=True, default=str)
-        if target not in text:
+        if not _contains(record, target):
             continue
         store = record.get("store")
         identifier = str(record.get("id", ""))
@@ -210,20 +246,30 @@ def check_residual(records, subject):
     return hits
 
 
+def _run_request(item):
+    if not isinstance(item, dict):
+        raise ValueError(ERR_INVALID)
+    for field in ("subject", "stores", "scope"):
+        if field not in item:
+            raise ValueError(ERR_INVALID)
+    collected = collect(item["subject"], item["stores"])
+    scoped = filter_scope(collected, item["scope"])
+    return redact_third_party(scoped)
+
+
 def batch_export(items):
-    """Run independent export requests and return one result per request."""
+    """Run independent export requests and return one result per request.
+
+    A failing request (including an empty result) yields an empty list for
+    that entry only; every other request is unaffected and no pagination
+    state leaks between requests.
+    """
     if not isinstance(items, (list, tuple)):
         raise ValueError(ERR_INVALID)
     results = []
-    seen = set()
     for item in items:
-        if not isinstance(item, dict):
-            raise ValueError(ERR_INVALID)
-        for field in ("subject", "stores", "scope"):
-            if field not in item:
-                raise ValueError(ERR_INVALID)
-        collected = collect(item["subject"], item["stores"], seen)
-        scoped = filter_scope(collected, item["scope"])
-        redacted = redact_third_party(scoped)
-        results.append(redacted)
+        try:
+            results.append(_run_request(item))
+        except ValueError:
+            results.append([])
     return results
